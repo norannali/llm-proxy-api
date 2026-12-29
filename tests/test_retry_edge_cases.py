@@ -1,4 +1,6 @@
 
+from datetime import datetime, timedelta, timezone
+from email.utils import format_datetime
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -6,8 +8,10 @@ import httpx
 import pytest
 
 from app.services.llm_client import LLMResult
-from app.services.retry import generate_with_retry
-
+from app.services.retry import (
+    generate_with_retry,
+    get_retry_after_seconds,
+)
 
 def make_settings(max_retries=3):
     return SimpleNamespace(
@@ -159,3 +163,155 @@ async def test_timeout_then_success(
     assert result == expected_result
     assert llm_client.generate.await_count == 2
     assert disable_retry_delays.await_count == 1
+
+
+@pytest.mark.asyncio
+async def test_remote_protocol_error_then_success(
+    disable_retry_delays,
+):
+    expected_result = LLMResult(
+        response="Recovered after protocol error",
+        model="test-model",
+        input_tokens=12,
+        output_tokens=6,
+    )
+
+    llm_client = SimpleNamespace(
+        generate=AsyncMock(
+            side_effect=[
+                httpx.RemoteProtocolError(
+                    "Server disconnected unexpectedly"
+                ),
+                expected_result,
+            ]
+        )
+    )
+
+    result = await generate_with_retry(
+        llm_client=llm_client,
+        prompt="Test prompt",
+        settings=make_settings(),
+    )
+
+    assert result == expected_result
+    assert llm_client.generate.await_count == 2
+    assert disable_retry_delays.await_count == 1
+
+
+def test_retry_after_seconds_header():
+    request = httpx.Request(
+        "POST",
+        "https://provider.example.com/chat/completions",
+    )
+
+    response = httpx.Response(
+        429,
+        headers={"Retry-After": "3"},
+        request=request,
+    )
+
+    delay = get_retry_after_seconds(
+        response=response,
+        max_delay=8.0,
+    )
+
+    assert delay == 3.0
+
+
+def test_retry_after_http_date_header():
+    retry_date = datetime.now(timezone.utc) + timedelta(seconds=10)
+
+    retry_after = format_datetime(
+        retry_date,
+        usegmt=True,
+    )
+
+    request = httpx.Request(
+        "POST",
+        "https://provider.example.com/chat/completions",
+    )
+
+    response = httpx.Response(
+        429,
+        headers={"Retry-After": retry_after},
+        request=request,
+    )
+
+    delay = get_retry_after_seconds(
+        response=response,
+        max_delay=20.0,
+    )
+
+    assert delay is not None
+    assert 8.0 <= delay <= 10.0
+
+
+def test_invalid_retry_after_header():
+    request = httpx.Request(
+        "POST",
+        "https://provider.example.com/chat/completions",
+    )
+
+    response = httpx.Response(
+        429,
+        headers={"Retry-After": "invalid-value"},
+        request=request,
+    )
+
+    delay = get_retry_after_seconds(
+        response=response,
+        max_delay=8.0,
+    )
+
+    assert delay is None
+
+
+@pytest.mark.asyncio
+async def test_retry_loop_respects_retry_after(
+    disable_retry_delays,
+):
+    expected_result = LLMResult(
+        response="Success",
+        model="test-model",
+        input_tokens=10,
+        output_tokens=5,
+    )
+
+    request = httpx.Request(
+        "POST",
+        "https://provider.example.com/chat/completions",
+    )
+
+    response = httpx.Response(
+        429,
+        headers={"Retry-After": "3"},
+        request=request,
+    )
+
+    provider_error = httpx.HTTPStatusError(
+        "Rate limited",
+        request=request,
+        response=response,
+    )
+
+    llm_client = SimpleNamespace(
+        generate=AsyncMock(
+            side_effect=[
+                provider_error,
+                expected_result,
+            ]
+        )
+    )
+
+    result = await generate_with_retry(
+        llm_client=llm_client,
+        prompt="Test prompt",
+        settings=make_settings(),
+    )
+
+    assert result == expected_result
+    assert llm_client.generate.await_count == 2
+
+    # The retry loop must use Retry-After, not random jitter.
+    disable_retry_delays.assert_awaited_once_with(3.0)
+
